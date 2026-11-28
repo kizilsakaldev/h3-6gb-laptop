@@ -13,7 +13,7 @@ Temel [animede/Diffusers_minimax-h3](https://github.com/animede/Diffusers_minima
 [Claude Code](https://claude.com/claude-code)'u boş bir klasörde açın ve şunu yapıştırın:
 
 ```text
-Bu repoyu oku ve kur: https://github.com/hamza0zcan/h3-6gb-laptop
+Bu repoyu oku ve kur: https://github.com/kizilsakaldev/h3-6gb-laptop
 Klonla, CLAUDE.md dosyasındaki adımları sırayla uygula. Her adımdan sonra kontrolü yap,
 hata çıkarsa çöz ve devam et. Sanal bellek ayarı gibi benim yapmam gereken bir şey olursa
 bana söyle ve bekle. Sonunda tek bir test klibi üret ve süresini söyle.
