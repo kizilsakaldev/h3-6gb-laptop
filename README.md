@@ -2,7 +2,7 @@
 
 RTX 3060 Laptop (6 GB VRAM) + 32 GB RAM + NVMe SSD üzerinde MiniMax H3 ile ilk ve son kareden video (FL2VA) üretmek için kullandığımız her şey burada.
 
-Temel [animede/Diffusers_minimax-h3](https://github.com/animede/Diffusers_minimax-h3) (uzuki425). Modeli ekran kartına komple yüklemek yerine her adımda diskten parça parça okuyor. Biz üstüne üç şey ekledik:
+Temel [animede/Diffusers_minimax-h3](https://github.com/animede/Diffusers_minimax-h3) (YUZUKI). Modeli ekran kartına komple yüklemek yerine her adımda diskten parça parça okuyor. Biz üstüne üç şey ekledik:
 
 1. **Gerçek 32B metin kodlayıcı.** Repo, H3'ün asıl 32 milyarlık metin kodlayıcısı yerine 4 milyarlık bir projeksiyon kullanıyor. Biz asıl kodlayıcıyı parça parça indirip 4 bite (NF4) sıkıştırıyoruz (~16 GB) ve diskten offload ediyoruz. Ekran kartında ~2 GB tutuyor. Yama: `patches/`, hazırlık: `te32_hazirla.py`.
 2. **Gece kuyruğu.** `kuyruk/*.json` sahnelerini sırayla üretir, kareleri video oranına kırpar, parçaları birleştirir, sabah `ciktilar/index.html` galerisini hazırlar: `gece.py`.
