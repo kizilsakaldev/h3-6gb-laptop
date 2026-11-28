@@ -1,0 +1,9 @@
+{
+  "sahne": "ornek-kum-saati",
+  "aciklama": "Maskot kum saatini çeviriyor, kum akıyor",
+  "kareler": ["C:/kareler/kum-saati-a.png", "C:/kareler/kum-saati-b.png"],
+  "boyut": [640, 1152],
+  "saniye": 6,
+  "promptlar": ["Silent film. One single continuous shot, locked-off camera, no cuts, no zoom. The character gently turns the hourglass; sand flows down. By the fifth second the motion ends and he stays still. Final state: top bulb empty, all the sand piled in the bottom bulb."],
+  "alternatifler": [{"ad": "a", "seed": 11}, {"ad": "b", "seed": 23}]
+}

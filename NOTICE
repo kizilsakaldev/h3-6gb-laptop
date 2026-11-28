@@ -1,0 +1,9 @@
+h3-6gb-paylasim
+
+Bu repo, animede/Diffusers_minimax-h3 (Copyright 2026 YUZUKI (animede),
+Apache License 2.0) üzerine yazılmış bir yama ve yardımcı betikler içerir.
+patches/ altındaki yama, o projenin core/runner.py dosyasını değiştirir.
+Kaynak: https://github.com/animede/Diffusers_minimax-h3
+
+MiniMax H3 model ağırlıkları bu repoda bulunmaz; MiniMax H3 Community
+License'a tabidir: https://huggingface.co/MiniMaxAI/MiniMax-H3/blob/main/LICENSE
