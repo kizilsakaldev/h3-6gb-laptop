@@ -13,3 +13,8 @@ Bir haftada yaptığımız hatalardan çıkan kurallar.
 9. **Kare promptu:** Kısa tut. Işık sahnenin içindeki kaynaklardan gelsin, ölçek gerçekçi olsun.
 10. **Ölç:** Rakamı kendin ölç (Görev Yöneticisi). Programın gösterdiği tepe VRAM gerçek doluluğu göstermiyor.
 11. **Sunucuyu yeniden başlat:** Art arda üretimde sunucu RAM'i tam boşaltmıyor; bizde üçüncü klip 12 dakikadan 56 dakikaya çıktı. Her klipten sonra sunucuyu kapatıp aç (`gece.py` bunu kendisi yapıyor; kendi scriptini yazıyorsan Claude'a bunu ekletmeyi unutma).
+12. **Süre sınırı:** Bir klip en fazla 10 sn; 12 sn'de bellek hatası alıyoruz. Uzun sahnede zincir kurun: bir klibin son karesi sonrakinin ilk karesi.
+13. **Kodlayıcı:** Varsayılan 4B (görselde referansa daha sadık). Konuşmalı sahnede 32B: `<d>` etiketi yalnız onda çalışıyor, 4B tırnakla yazılan Türkçeyi bozuk söylüyor.
+14. **Laptop:** Ekranı dahili grafiğe verin (Standart / Hybrid / MSHybrid). Bizde %98 dolu, 87 °C kart 65 °C'ye indi ve yarım GB VRAM açıldı.
+15. **Sıra:** Görsel ve video modeli 6 GB'a birlikte sığmaz. Önce bir grubun karelerini, sonra videolarını üretin.
+16. **Puan ve not:** Her klibe 1–7 puan verin, beğenmediğinize not yazıp yeniden isteyin. Her klibi etiketleyip indeksleyin.

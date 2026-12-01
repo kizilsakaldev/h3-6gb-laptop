@@ -1,0 +1,465 @@
+diff --git a/core/runner.py b/core/runner.py
+index 11a94e6..0c2711b 100644
+--- a/core/runner.py
++++ b/core/runner.py
+@@ -720,7 +720,8 @@ H3_TE_PREQUANT_MIN_FREE_GB = float(os.environ.get("H3_TE_PREQUANT_MIN_FREE_GB",
+ # te_proj=True かつ `runner.H3_TE_PROJ` が空文字のときだけこれを書き込む -- env で
+ # 明示的にローカルパス等を指定している場合はそちらを優先し、上書きしない。
+ H3_TE_PROJ_DEFAULT_REPO = "NicoLab28/ClipProj-MiniMax-H3"
+-H3_TE_PROJ = os.environ.get("H3_TE_PROJ", "").strip()
++# Yerel yama (2026-11-23): H3_TE_FILE32=1 iken 32B TE diskten akıtılır, 4B projeksiyon kapatılır (8gb profili H3_TE_PROJ basar).
++H3_TE_PROJ = "" if os.environ.get("H3_TE_FILE32", "").strip() == "1" else os.environ.get("H3_TE_PROJ", "").strip()
+ # `H3_TE_PROJ` が HF リポジトリIDのときに読むファイル名。ローカルパス指定時は無視される。
+ # 既定ファイル名の変遷 (2026-08-12): 配布元が `h3_qwen3vl_4b_tap24.safetensors` を
+ # `obsolete/` へ移動し、**再校正版** `mmh3-4b-ClipProj.safetensors` に置き換えた
+@@ -1384,6 +1385,89 @@ H3_TE_STREAM_WINDOW = max(1, int(os.environ.get("H3_TE_STREAM_WINDOW", "2").stri
+ H3_TE_STREAM_MIN_FREE_RAM_GB = float(os.environ.get("H3_TE_STREAM_MIN_FREE_RAM_GB", "10").strip() or "10")
+ 
+ 
++def _install_lean_prompt_embeds() -> None:
++    """Yerel yama (2026-11-23): get_qwen3vl_prompt_embeds tüm katman çıktılarını (output_hidden_states) tutuyor;
++    6 GB'ta yer yok. Yalnız hidden_states[k] = layers[k-1] çıktısını kancayla yakalar ve sonraki katmanları atlar."""
++    from diffusers.modular_pipelines.minimax_h3 import encoders as _enc
++    if getattr(_enc.get_qwen3vl_prompt_embeds, "_lean", False):
++        return
++
++    class _Dur(Exception):
++        pass
++
++    def lean(text_encoder, processor, token_ids, vision_inputs=None, text_encoder_layer=50, device=None, dtype=None):
++        device = device or DEVICE
++        input_ids = torch.tensor([token_ids], dtype=torch.long, device=device)
++        mm = torch.tensor(processor.create_mm_token_type_ids([token_ids]), dtype=torch.long, device=device)
++        vk = {n: (v.to(device, text_encoder.dtype) if n.startswith("pixel_") else v.to(device)) for n, v in (vision_inputs or {}).items()}
++        hook = getattr(text_encoder, "_hf_hook", None)
++        if hook is not None and hasattr(hook, "pre_forward"):
++            hook.pre_forward(text_encoder)
++        lay = text_encoder.model.language_model.layers[text_encoder_layer - 1]
++        box = {}
++
++        def yakala(_m, _a, out):
++            box["h"] = (out[0] if isinstance(out, tuple) else out).detach().clone()
++            raise _Dur()
++
++        h = lay.register_forward_hook(yakala)
++        try:
++            text_encoder.model(input_ids=input_ids, attention_mask=torch.ones_like(input_ids), mm_token_type_ids=mm,
++                               use_cache=False, output_hidden_states=False, **vk)
++        except _Dur:
++            pass
++        finally:
++            h.remove()
++            fs = getattr(text_encoder, "_te_file_streamer", None)
++            if fs is not None and hasattr(fs, "_reset"):
++                try:
++                    fs._reset()
++                except Exception:
++                    logger.exception("H3_TE_FILE32: akıtıcı sıfırlanamadı")
++        return box["h"].to(device=device, dtype=dtype or box["h"].dtype)
++
++    lean._lean = True
++    _enc.get_qwen3vl_prompt_embeds = lean
++    logger.info("H3_TE_FILE32: hafif prompt embed (yalnız katman %s çıktısı) açık", "k-1")
++
++
++def _install_te_sdpa_qchunk(chunk: int = 512) -> None:
++    """Yerel yama (2026-11-23): maskeli SDPA (math yolu) L x L tabloyu tek seferde açıp 6 GB kartta OOM veriyor.
++    Sorguyu `chunk` tokenlik parçalara bölüp maskeyi de aynı satırlardan keser; sonuç birebir aynıdır."""
++    from transformers.modeling_utils import ALL_ATTENTION_FUNCTIONS
++    orig = ALL_ATTENTION_FUNCTIONS["sdpa"]
++    if getattr(orig, "_qchunk", False):
++        return
++
++    def qchunk(module, query, key, value, attention_mask, **kw):
++        L = query.shape[2]
++        if L <= chunk:
++            return orig(module, query, key, value, attention_mask, **kw)
++        causal = kw.get("is_causal")
++        causal = getattr(module, "is_causal", True) if causal is None else causal
++        Lk = key.shape[2]
++        outs = []
++        for i in range(0, L, chunk):
++            j = min(i + chunk, L)
++            if attention_mask is not None:
++                m = attention_mask[:, :, i:j, :] if attention_mask.shape[-2] == L else attention_mask
++                k_, v_ = key, value
++            elif causal and Lk == L:
++                # nedensel: satır r (mutlak i+r) yalnız 0..i+r anahtarlarını görür
++                m = torch.ones(j - i, j, dtype=torch.bool, device=query.device).tril(diagonal=i)[None, None]
++                k_, v_ = key[:, :, :j], value[:, :, :j]
++            else:
++                m, k_, v_ = None, key, value
++            kw2 = dict(kw); kw2["is_causal"] = False
++            o, _ = orig(module, query[:, :, i:j], k_, v_, m, **kw2)
++            outs.append(o)
++        return torch.cat(outs, dim=1), None
++
++    qchunk._qchunk = True
++    ALL_ATTENTION_FUNCTIONS["sdpa"] = qchunk
++    logger.info("H3_TE_FILE32: TE SDPA sorgu parçalama açık (chunk=%d)", chunk)
++
++
+ def _apply_te_stream(text_encoder) -> float:
+     """`H3_TE_STREAM`: 適用して pinned GiB を返す。冪等。呼び出し側が `not self._te_external` を保証する。"""
+     from core.testream import apply_te_stream
+@@ -5589,6 +5673,12 @@ class MiniMaxH3Runner:
+             self._turbo_lora_wrapped = True
+             logger.info("H3_TURBO_LORA=1 (group): applied turbo LoRA on CPU before the block streamer "
+                         "(%d layers wrapped), FBC force-disabled", n)
++        if os.environ.get("H3_PIH3", "0").strip() == "1":
++            # Yerel yama 2026-11-30: pi-H3 adaptörü (core/pih3.py). Akıtıcıdan önce: LoRA tamponları GPU'da kalır,
++            # okunmayan adaln_proj/norm_out lineerleri akıtıcıya girmesin.
++            from core import pih3
++
++            logger.warning("H3_PIH3=1 (group): %s", pih3.apply_pih3(self._pipe.transformer))
+         self._attach_group_offload(self._pipe.transformer, "transformer")
+         if H3_FF_CHUNK:
+             logger.info("transformer: feed-forward chunked by %d tokens on %d blocks (H3_FF_CHUNK)",
+@@ -6667,6 +6757,8 @@ class MiniMaxH3Runner:
+         """
+         if not (cache_dir / "config.json").exists():
+             return False
++        if os.environ.get("H3_TE_FILE32", "").strip() == "1":
++            return self._load_te32_file(cache_dir, progress)
+         if progress:
+             progress.update(
+                 phase="loading_text_encoder",
+@@ -6709,6 +6801,79 @@ class MiniMaxH3Runner:
+         interrupt_controller.check()
+         return True
+ 
++    def _load_te32_file(self, cache_dir: Path, progress: ProgressState | None = None) -> bool:
++        # Yükleme sırasında Windows VRAM sınırını geçici kaldır (gömme tablosu tek seferde ~1.5 GB ister).
++        _uncap = bool(H3_VRAM_LIMIT_GB) and torch.cuda.is_available()
++        _idx = DEVICE.index or 0
++        if _uncap:
++            torch.cuda.set_per_process_memory_fraction(1.0, _idx)
++        try:
++            return self._load_te32_file_inner(cache_dir, progress)
++        finally:
++            if _uncap:
++                gc.collect(); torch.cuda.empty_cache()
++                _total = torch.cuda.get_device_properties(_idx).total_memory / 1e9
++                torch.cuda.set_per_process_memory_fraction(min(1.0, float(H3_VRAM_LIMIT_GB) / _total), _idx)
++                logger.info("H3_TE_FILE32: VRAM sınırı geri kondu. gpu=%s", gpu_mem_gb())
++
++    def _load_te32_file_inner(self, cache_dir: Path, progress: ProgressState | None = None) -> bool:
++        """Yerel yama (2026-11-23): 32B TE'yi (NF4, 51 katman) 6 GB kartta çalıştırır. Önbellek 1 katmanlı
++        yapılandırmayla yüklenir (görsel kule + gömme + katman 0 GPU'ya), kalan 50 katman katman 0'ın boş kopyaları
++        olarak eklenir ve hepsi FileBlockStreamer ile NF4 dosyalarından encode sırasında tek tek GPU'ya akıtılır."""
++        import copy
++        from transformers import AutoConfig, AutoModelForImageTextToText
++        from core import filestream
++        from core.blockstream import collect_slots, _set
++
++        if progress:
++            progress.update(phase="loading_text_encoder", message="text_encoder (32B NF4, diskten akıtma) yükleniyor...")
++        t0 = time.time()
++        try:
++            cfg = AutoConfig.from_pretrained(str(cache_dir))
++            n_full = int(cfg.text_config.num_hidden_layers)
++            cfg.text_config.num_hidden_layers = 1
++            te = AutoModelForImageTextToText.from_pretrained(str(cache_dir), config=cfg, dtype=torch.bfloat16,
++                                                             device_map="cuda")
++        except Exception:
++            logger.exception("H3_TE_FILE32: 32B önbellek yüklenemedi: %s", cache_dir)
++            return False
++        _install_te_sdpa_qchunk()
++        _install_lean_prompt_embeds()
++        lm = te.model.language_model
++        base = lm.layers[0]
++        for i in range(1, n_full):
++            lay = copy.deepcopy(base)
++            for owner, attr, t in collect_slots(lay):
++                _set(owner, attr, torch.empty(0, dtype=t.dtype, device=t.device))
++            for mod in lay.modules():
++                if hasattr(mod, "layer_idx"):
++                    mod.layer_idx = i
++            lm.layers.append(lay)
++        te.config.text_config.num_hidden_layers = n_full
++        if hasattr(lm, "config"):
++            lm.config.num_hidden_layers = n_full
++        gc.collect(); torch.cuda.empty_cache()
++        self._pipe.load_components(names=["tokenizer", "processor"])
++        self._pipe.text_encoder = te
++        self._text_encoder_loaded = True
++        logger.info("H3_TE_FILE32: iskelet %d katman, %.1fs. gpu=%s ram=%s", n_full, time.time() - t0, gpu_mem_gb(), ram_gb())
++        _install_patch_embed_linear(te)
++        _install_qwen3vl_submodule_timing(te)
++        if H3_TE_DIET:
++            _apply_te_diet(te)
++            logger.info("H3_TE_FILE32: TE_DIET sonrası gpu=%s", gpu_mem_gb())
++        files = sorted(Path(cache_dir).glob("*.safetensors"))
++        fs = filestream.FileBlockStreamer(lm.layers, DEVICE, root=lm, names_root=te, files=files, label="text_encoder32",
++                                          drop_units=H3_GROUP_STREAM_DROP_UNITS, ring=2)
++        te._te_stream_applied = True
++        te._te_file_streamer = fs
++        gc.collect(); torch.cuda.empty_cache()
++        logger.info("H3_TE_FILE32: akıtma hazır (%s), toplam %.1fs. gpu=%s ram=%s", fs.describe(), time.time() - t0,
++                    gpu_mem_gb(), ram_gb())
++        self._detach_te_if_external()
++        interrupt_controller.check()
++        return True
++
+     def _save_te_prequant(self, cache_dir: Path):
+         """ロード済み TE を量子化済みのまま保存する。失敗しても生成は続行する。
+ 
+@@ -7094,6 +7259,26 @@ class MiniMaxH3Runner:
+         return self._te_proj_path
+ 
+     def _load_text_encoder_proj(self, progress: ProgressState | None = None):
++        # Yerel yama (2026-11-21): H3_TE_LOAD_UNCAP=1 ise projected TE yuklenirken Windows VRAM
++        # ust siniri gecici kaldirilir (8B NF4 yuklemede tek seferde ~4.8GB ister, 6GB kartta 4.88GB
++        # sinira takiliyordu). Yukleme + TE_DIET/TE_STREAM bitince havuz bosaltilip sinir geri konur.
++        _uncap = (os.environ.get("H3_TE_LOAD_UNCAP", "").strip() == "1" and bool(H3_VRAM_LIMIT_GB)
++                  and torch.cuda.is_available())
++        _idx = DEVICE.index or 0
++        if _uncap:
++            torch.cuda.set_per_process_memory_fraction(1.0, _idx)
++            logger.info("H3_TE_LOAD_UNCAP: VRAM cap lifted while loading the projected TE")
++        try:
++            return self._load_text_encoder_proj_inner(progress)
++        finally:
++            if _uncap:
++                gc.collect()
++                torch.cuda.empty_cache()
++                _total = torch.cuda.get_device_properties(_idx).total_memory / 1e9
++                torch.cuda.set_per_process_memory_fraction(min(1.0, float(H3_VRAM_LIMIT_GB) / _total), _idx)
++                logger.info("H3_TE_LOAD_UNCAP: VRAM cap restored (%.2f GB). gpu=%s", float(H3_VRAM_LIMIT_GB), gpu_mem_gb())
++
++    def _load_text_encoder_proj_inner(self, progress: ProgressState | None = None):
+         """`H3_TE_PROJ` 有効時の text_encoder ロード経路: 32B TE の代わりに
+         `H3_TE_PROJ_MODEL` (既定 Qwen3-VL-4B-Instruct) を bf16 でロードし、学習済み
+         投影行列を一度だけロードしてキャッシュする。トークナイザ/プロセッサは H3 の
+@@ -7265,6 +7450,16 @@ class MiniMaxH3Runner:
+         cache_dir = self._te_prequant_dir()
+         if H3_TE_PREQUANT and TE_QUANT == "bnb-4bit" and self._load_te_from_prequant(cache_dir, progress):
+             return
++        # 2026-11-29 (bizim disk): 32B önbellek CUDA OOM ile yüklenemeyince aşağıdaki yol hub'dan ~64 GB
++        # bf16 TE indirmeye düşüyordu (23 Kas ve 29 Kas 14:58; disk doldu, istek takıldı). Önbellek varken indirme
++        # yok: GPU önbelleğini boşaltıp bir kez daha dene, olmazsa hata ver.
++        if (H3_TE_PREQUANT and TE_QUANT == "bnb-4bit" and not H3_ALLOW_WEIGHT_DOWNLOAD
++                and os.environ.get("H3_TE_FILE32", "").strip() == "1" and (cache_dir / "config.json").exists()):
++            gc.collect(); torch.cuda.empty_cache()
++            logger.warning("H3_TE_FILE32: önbellek ilk denemede yüklenemedi; GPU önbelleği boşaltıldı, yeniden deneniyor. gpu=%s", gpu_mem_gb())
++            if self._load_te_from_prequant(cache_dir, progress):
++                return
++            raise RuntimeError("H3_TE_FILE32: 32B TE önbelleği yüklenemedi; hub'dan indirme kapalı (H3_ALLOW_WEIGHT_DOWNLOAD=0).")
+         config_kwargs = self._text_encoder_config_kwargs()
+         prune_suffix = ", pruned to 51 layers" if H3_TE_PRUNE else ""
+         if TE_QUANT == "bnb-4bit":
+@@ -9172,8 +9367,12 @@ class MiniMaxH3Runner:
+                 # unloaded between requests either -- the *next* request needs TE first
+                 # regardless of which big model "waits", and reloading it now means the next
+                 # request does not pay TE's ~15-40s reload cost on its own critical path).
+-                with self._load_lock:
+-                    self._load_text_encoder(progress)
++                # 2026-11-29 (6 GB kart): bu ön yükleme 7 sn'lik videonun sonunda CUDA OOM verdi,
++                # bitmiş video kaydedilmeden istek takıldı. Varsayılan kapalı; sonraki istek TE'yi
++                # kendi girişinde zaten yüklüyor (~10 sn). Açmak için H3_TE_RELOAD_AFTER_DECODE=1.
++                if os.environ.get("H3_TE_RELOAD_AFTER_DECODE", "0").strip() == "1":
++                    with self._load_lock:
++                        self._load_text_encoder(progress)
+             # H3_LOWVRAM: deliberately do NOT reload the transformer here. This mode's
+             # steady state between requests is "nothing big resident" (see the H3_LOWVRAM
+             # module comment) -- the *next* request needs TE first, not transformer, so
+@@ -10514,8 +10713,10 @@ class MiniMaxH3Runner:
+                     # for the same reasoning as generate()'s own t2va decode tail: the next
+                     # request (t2va or ref2va) needs TE first regardless, so restoring it now
+                     # avoids paying its reload cost on that request's own critical path.
+-                    with self._load_lock:
+-                        self._load_text_encoder(progress)
++                    # 2026-11-29: generate() ile aynı -- varsayılan kapalı (6 GB kartta OOM).
++                    if os.environ.get("H3_TE_RELOAD_AFTER_DECODE", "0").strip() == "1":
++                        with self._load_lock:
++                            self._load_text_encoder(progress)
+                 # H3_LOWVRAM: deliberately do NOT reload transformer_ref/TE here -- same
+                 # "nothing big resident between requests" reasoning as generate()'s own
+                 # lowvram decode tail.
+diff --git a/core/pih3.py b/core/pih3.py
+new file mode 100644
+index 0000000..94de1bf
+--- /dev/null
++++ b/core/pih3.py
+@@ -0,0 +1,181 @@
++"""pi-H3 (Lakonik/pi-H3, MiniMax H3 Community License) adaptörünü bu projenin 6 GB akıtmalı hattına takar.
++Yerel yama, 2026-11-30 .
++
++Açık: H3_PIH3=1 (H3_PIH3_STEPS=2|4, varsayılan 2). Turbo LoRA (H3_TURBO_LORA=0) ve FBC önbelleği (H3_CACHE=none)
++kapalı olmalı; açıksa apply_pih3 reddeder.
++
++Referans (LakonLab v0.3, okunarak çıkarıldı; satır satır kopya değil):
++- `lakonlab/models/architectures/diffusers/minimax_h3.py`: AdaLN-pruned mimari. Zaman gömmesi 2688 boyut yerine 8 boyutlu
++  tablo (`time_embedder.table`, 1025 satır, t ∈ [0,1] doğrusal ara değer). Her blokta `adaln_proj.linear: Linear(8 → 18·hidden)`
++  (ağırlık adaptörden, bias = pruned tabanın `folded_bias`'ı), çıktı yerel `MiniMaxH3AdaLayerNormModulation` ile aynı biçimde
++  `view(-1, 6·hidden).chunk(6)`. `norm_out`: RMSNorm + `Linear(8 → 2·hidden)` (shift, scale). SiLU yok (pruned tabloya katlanmış).
++- `lakonlab/pipelines/utils.py::load_lakonlab_adapter`: "lora" anahtarları PEFT ile (alpha = rank → ölçek 1), diğer anahtarlar
++  tabanın üstüne yazılır (fp32 tutulur). Tabanın `folded_bias`'ları `linear.bias` olur.
++- `demo/example_pih3_vae_pipeline.py` + `pipeline_minimax_h3.py`: örnekleme düz Euler; yerel hattın `MiniMaxH3Scheduler`'ıyla
++  eşdeğer (zaman `t = 1 - sigma`, model veri yönlü hız verir, LakonLab `-output` ile standart yöne çevirip aynı Euler'i atar).
++  Sigma ızgarası `FlowEulerODEScheduler(shift, max_raw_t, final_step_size_scale=0.6)`: raw = linspace(max_raw_t,
++  max_raw_t·0.6/(n-1+0.6), n), sigma = s·raw/(1+(s-1)·raw), sonuna 0. Video shift 12, ses shift 3; max_raw_t 2 adımda 0.93,
++  4 adımda 0.96.
++Pruned tabanın gereken küçük tensörleri (37 GB yerine 18,6 MB) HTTP range ile çekildi: projeler/h3/pih3/pruned_adaln_parcalari.safetensors
++"""
++from __future__ import annotations
++
++import glob
++import logging
++import os
++import time
++
++import torch
++import torch.nn.functional as F
++
++logger = logging.getLogger("minimax_h3.pih3")
++
++H3_PIH3 = os.environ.get("H3_PIH3", "0").strip() == "1"
++H3_PIH3_STEPS = int(os.environ.get("H3_PIH3_STEPS", "2"))
++_HF = os.path.join(os.path.expanduser("~"), ".cache", "huggingface", "hub", "models--Lakonik--pi-H3", "snapshots")
++H3_PIH3_ADAPTER = os.environ.get("H3_PIH3_ADAPTER", "").strip()
++H3_PIH3_PRUNED_PARTS = os.environ.get(
++    "H3_PIH3_PRUNED_PARTS",
++    os.path.normpath(os.path.join(os.path.dirname(__file__), "..", "..", "pih3", "pruned_adaln_parcalari.safetensors")))
++MAX_RAW_T = {2: 0.93, 4: 0.96}
++FINAL_STEP_SIZE_SCALE = 0.6
++
++
++def adapter_path(steps: int = H3_PIH3_STEPS) -> str:
++    if H3_PIH3_ADAPTER:
++        return H3_PIH3_ADAPTER
++    hits = glob.glob(os.path.join(_HF, "*", f"pi_h3_{steps}step_adapter", "diffusion_pytorch_model.safetensors"))
++    if not hits:
++        raise FileNotFoundError(f"pi-H3 {steps} adım adaptörü HF önbelleğinde yok ({_HF})")
++    return hits[0]
++
++
++def pih3_sigmas(shift: float, steps: int = H3_PIH3_STEPS) -> list[float]:
++    m = MAX_RAW_T[steps]
++    if steps == 1:
++        raw = [m]
++    else:
++        last = m * FINAL_STEP_SIZE_SCALE / (steps - 1 + FINAL_STEP_SIZE_SCALE)
++        raw = [m + (last - m) * i / (steps - 1) for i in range(steps)]
++    return [shift * r / (1 + (shift - 1) * r) for r in raw] + [0.0]
++
++
++def patch_scheduler() -> None:
++    """MiniMaxH3Scheduler.set_timesteps: sigmas verilmemişse pi-H3 ızgarasını kullan (video/ses ayrı shift)."""
++    from diffusers.schedulers.scheduling_minimax_h3 import MiniMaxH3Scheduler
++
++    if getattr(MiniMaxH3Scheduler, "_pih3_patched", False):
++        return
++    orig = MiniMaxH3Scheduler.set_timesteps
++
++    def set_timesteps(self, num_inference_steps=None, device=None, sigmas=None):
++        if sigmas is None:
++            sigmas = pih3_sigmas(float(self._shift))
++            logger.info("pi-H3: shift=%.1f sigmalar=%s (istenen adım %s yok sayıldı)", float(self._shift),
++                        [round(s, 5) for s in sigmas], num_inference_steps)
++        return orig(self, num_inference_steps=None, device=device, sigmas=sigmas)
++
++    MiniMaxH3Scheduler.set_timesteps = set_timesteps
++    MiniMaxH3Scheduler._pih3_patched = True
++
++
++def _table_lerp(table: torch.Tensor, timestep: torch.Tensor) -> torch.Tensor:
++    steps = table.shape[0] - 1
++    position = timestep.float().flatten().to(table.device).clamp(0, 1) * steps
++    lower = position.floor().clamp(max=steps - 1).long()
++    return torch.lerp(table[lower], table[lower + 1], (position - lower).unsqueeze(-1))
++
++
++def apply_pih3(transformer, steps: int = H3_PIH3_STEPS, device: str | torch.device = "cuda") -> dict:
++    """Transformer'ı (CPU'da, akıtıcı kurulmadan önce) pi-H3'e çevirir. Dönüş: sayımlar (günlük için)."""
++    from safetensors.torch import load_file
++
++    from core.runner import _TurboLoRALinear, _get_module_by_dotted_path, _set_module_by_dotted_path, H3_TURBO_LORA, H3_CACHE
++
++    if H3_TURBO_LORA:
++        raise RuntimeError("H3_PIH3=1 ile turbo LoRA birlikte kullanılamaz: H3_TURBO_LORA=0 verin.")
++    if H3_CACHE == "fbc":
++        raise RuntimeError("H3_PIH3=1 ile FBC önbelleği adım atlar: H3_CACHE=none verin.")
++    t0 = time.time()
++    ad = load_file(adapter_path(steps))
++    pr = load_file(H3_PIH3_PRUNED_PARTS)
++    dev = torch.device(device)
++    hidden = transformer.config.hidden_size
++    nblocks = len(transformer.transformer_blocks)
++
++    # 1) LoRA (rank 64, ölçek 1): attn.to_out.0, ff.net.0.proj, ff.net.2 — yerel turbo sarmalayıcısıyla, bf16 GPU'da
++    n_lora = 0
++    for path in sorted({k.rsplit(".lora_", 1)[0] for k in ad if ".lora_" in k}):
++        base = _get_module_by_dotted_path(transformer, path)
++        if not isinstance(base, torch.nn.Linear):
++            raise RuntimeError(f"pi-H3 LoRA hedefi Linear değil: {path} ({type(base).__name__})")
++        a = ad[f"{path}.lora_A.weight"].to(device=dev, dtype=torch.bfloat16)
++        b = ad[f"{path}.lora_B.weight"].to(device=dev, dtype=torch.bfloat16)
++        if a.shape[1] != base.in_features or b.shape[0] != base.out_features:
++            raise RuntimeError(f"pi-H3 LoRA boyut uyuşmazlığı {path}: A{tuple(a.shape)} B{tuple(b.shape)} "
++                               f"in={base.in_features} out={base.out_features}")
++        _set_module_by_dotted_path(transformer, path, _TurboLoRALinear(base, a, b, scale=1.0))
++        n_lora += 1
++
++    # 2) zaman gömmesi: time_proj kimlik (ham t geçer), time_embedder = 8 boyutlu tablo
++    table = pr["time_embedder.table"].to(device=dev, dtype=torch.float32)
++    transformer.time_proj.forward = lambda timestep: timestep.float().reshape(-1, 1)
++    transformer.time_embedder.forward = lambda x: _table_lerp(table, x)
++
++    # 3) blok AdaLN: Linear(8 → 18·hidden), bias = pruned folded_bias (fp32 hesap, bf16 çıktı: yerel lineer gibi)
++    for i, block in enumerate(transformer.transformer_blocks):
++        w = ad[f"transformer_blocks.{i}.adaln_proj.linear.weight"].to(device=dev, dtype=torch.float32)
++        bias = pr[f"transformer_blocks.{i}.adaln_proj.folded_bias"].to(device=dev, dtype=torch.float32)
++        if w.shape != (18 * hidden, table.shape[1]):
++            raise RuntimeError(f"pi-H3 adaln_proj {i} boyutu beklenmedik: {tuple(w.shape)}")
++
++        def adaln_forward(temb, w=w, bias=bias):
++            out = F.linear(temb.to(w.dtype), w, bias).to(torch.bfloat16)
++            return out.view(-1, 6 * hidden).chunk(6, dim=-1)
++
++        block.adaln_proj.forward = adaln_forward
++        # artık okunmayan 2688→96768 ağırlığını akıtıcıya yüklemeyelim (blok başına ~260 MB int8)
++        block.adaln_proj.linear = torch.nn.Identity()
++
++    # 4) norm_out: RMSNorm(ağırlık adaptörden) + Linear(8 → 2·hidden) (shift, scale)
++    wn = ad["norm_out.linear.weight"].to(device=dev, dtype=torch.float32)
++    # adaptör norm_out.linear.bias'ı da taşıyor (load_lakonlab_adapter'da üstüne yazılan, tabanın folded_bias'ının yerine geçer)
++    bn = (ad["norm_out.linear.bias"] if "norm_out.linear.bias" in ad else pr["norm_out.folded_bias"]).to(device=dev, dtype=torch.float32)
++    nw = ad["norm_out.norm.weight"].to(device=dev, dtype=torch.float32)
++    eps = float(getattr(transformer.config, "final_norm_eps", 1e-5))
++
++    # 15:42 ilk denemede OOM: bütün dizi (~37k satır × 5376) fp32'ye çevrilince 6 GB doldu -> satır parçaları halinde
++    NORM_PARCA = 4096
++
++    def norm_out_forward(hidden_states, temb, timestep_indices):
++        shift, scale = F.linear(temb.to(torch.float32), wn, bn).chunk(2, dim=-1)
++        out = torch.empty_like(hidden_states)
++        n = hidden_states.shape[-2]
++        for s in range(0, n, NORM_PARCA):
++            e = min(s + NORM_PARCA, n)
++            idx = timestep_indices[s:e]
++            h = F.rms_norm(hidden_states[..., s:e, :].float(), (hidden,), nw, eps)
++            out[..., s:e, :] = (h * (1 + scale[idx]) + shift[idx]).to(hidden_states.dtype)
++            del h
++        return out
++
++    transformer.norm_out.forward = norm_out_forward
++    transformer.norm_out.linear = torch.nn.Identity()
++
++    # 5) çıkış başları: proj_out, audio_proj_out tamamen adaptörden
++    for name in ("proj_out", "audio_proj_out"):
++        mod = getattr(transformer, name)
++        w = ad[f"{name}.weight"].to(device=dev, dtype=torch.float32)
++        b = ad[f"{name}.bias"].to(device=dev, dtype=torch.float32)
++        if w.shape != tuple(mod.weight.shape):
++            raise RuntimeError(f"pi-H3 {name} boyutu {tuple(w.shape)} ≠ taban {tuple(mod.weight.shape)}")
++        # bf16 ağırlıkla (tüm diziyi fp32'ye çevirmeden); çıktı küçük (96 / 32 kanal)
++        wb, bb = w.to(torch.bfloat16), b.to(torch.bfloat16)
++        mod.forward = (lambda x, wb=wb, bb=bb: F.linear(x.to(torch.bfloat16), wb, bb).to(x.dtype))
++
++    patch_scheduler()
++    info = {"lora": n_lora, "bloklar": nblocks, "adim": steps, "sn": round(time.time() - t0, 1),
++            "sigma_video": [round(s, 5) for s in pih3_sigmas(12.0, steps)],
++            "sigma_ses": [round(s, 5) for s in pih3_sigmas(3.0, steps)]}
++    logger.warning("pi-H3 uygulandı: %s", info)
++    return info

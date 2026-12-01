@@ -1,9 +1,15 @@
-h3-6gb-paylasim
+h3-6gb-laptop
 
-Bu repo, animede/Diffusers_minimax-h3 (Copyright 2026 YUZUKI (animede),
-Apache License 2.0) üzerine yazılmış bir yama ve yardımcı betikler içerir.
-patches/ altındaki yama, o projenin core/runner.py dosyasını değiştirir.
-Kaynak: https://github.com/animede/Diffusers_minimax-h3
+Bu repo şu projeler üzerine yazılmış yamalar ve yardımcı betikler içerir:
+- animede/Diffusers_minimax-h3 (Copyright 2026 YUZUKI (animede), Apache License 2.0).
+  patches/0001 o projenin core/runner.py dosyasını değiştirir ve core/pih3.py ekler.
+  Kaynak: https://github.com/animede/Diffusers_minimax-h3
+- animede/minimax-h3-image-server (YUZUKI (animede), Apache License 2.0).
+  patches/0002 app/config.py, app/engine.py ve app/pruned_image.py dosyalarını değiştirir.
+  Kaynak: https://github.com/animede/minimax-h3-image-server
+- core/pih3.py, Lakonik/pi-H3 (LakonLab) yönteminin bu projenin akıtmalı hattına
+  uyarlamasıdır; kod okunarak yeniden yazıldı. Adaptör ağırlıkları:
+  https://huggingface.co/Lakonik/pi-H3
 
-MiniMax H3 model ağırlıkları bu repoda bulunmaz; MiniMax H3 Community
+MiniMax H3 ve türev model ağırlıkları bu repoda bulunmaz; MiniMax H3 Community
 License'a tabidir: https://huggingface.co/MiniMaxAI/MiniMax-H3/blob/main/LICENSE

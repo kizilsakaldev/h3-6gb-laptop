@@ -5,3 +5,5 @@ kirpik/
 kuyruk/*.json
 *.log
 __pycache__/
+minimax-h3-image-server/
+pih3/*.safetensors
